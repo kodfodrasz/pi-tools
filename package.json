@@ -1,0 +1,20 @@
+{
+  "name": "kodfodrasz-pi-tools",
+  "private": true,
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./tools/quota-watchdog/.pi/extensions/quota-watchdog.ts"
+    ],
+    "skills": [
+      "./skills/github-app",
+      "./skills/kodfodrasz"
+    ]
+  }
+}

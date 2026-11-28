@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Run commands with repository-scoped GitHub App credentials."""
+
+import argparse
+from datetime import datetime, timezone
+import fnmatch
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.request
+
+API = "https://api.github.com"
+SYSTEM_DIR = Path("/etc/pi-gh")
+REPO_PART = re.compile(r"[A-Za-z0-9_.-]+\Z")
+TOKEN = re.compile(r"[A-Za-z0-9_.-]+\Z")
+
+
+class Error(Exception):
+    pass
+
+
+def user_dir():
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "pi-gh"
+
+
+def repository(value):
+    parts = value.split("/")
+    if len(parts) != 2 or any(not REPO_PART.fullmatch(p) or p in (".", "..") for p in parts):
+        raise Error("repository must be OWNER/REPO, not a URL or pattern")
+    return value.lower()
+
+
+def valid_pattern(value):
+    if not isinstance(value, str):
+        return False
+    parts = value.split("/")
+    return len(parts) == 2 and all(part and not re.search(r"[^A-Za-z0-9_.?*\[\]!-]", part) for part in parts)
+
+
+def matches(repo, pattern):
+    return all(fnmatch.fnmatchcase(part, glob) for part, glob in zip(repo.lower().split("/"), pattern.lower().split("/")))
+
+
+def allowed(repo, config):
+    rules = config["repositories"]
+    return any(matches(repo, p) for p in rules["allow"]) and not any(matches(repo, p) for p in rules["deny"])
+
+
+def load_config(explicit=None):
+    paths = [Path(explicit).expanduser()] if explicit else [user_dir() / "config.toml", SYSTEM_DIR / "config.toml"]
+    path = next((p for p in paths if p.exists()), None)
+    if path is None:
+        raise Error("configuration missing; create ~/.config/pi-gh/config.toml (see config.example.toml)")
+    try:
+        with path.open("rb") as stream:
+            config = tomllib.load(stream)
+    except (OSError, ValueError):
+        raise Error(f"cannot read valid TOML configuration: {path}") from None
+    if set(config) != {"app", "repositories"}:
+        raise Error("configuration must contain only [app] and [repositories]")
+    app, rules = config["app"], config["repositories"]
+    if not isinstance(app, dict) or set(app) - {"app_id", "installation_id", "key_file"}:
+        raise Error("unknown [app] setting")
+    for field in ("app_id", "installation_id"):
+        if type(app.get(field)) is not int or app[field] <= 0:
+            raise Error(f"app.{field} must be a positive integer")
+    if "key_file" in app and (not isinstance(app["key_file"], str) or not app["key_file"]):
+        raise Error("app.key_file must be a nonempty path")
+    if not isinstance(rules, dict) or set(rules) - {"allow", "deny"}:
+        raise Error("unknown [repositories] setting")
+    rules.setdefault("deny", [])
+    for field in ("allow", "deny"):
+        patterns = rules.get(field)
+        if not isinstance(patterns, list) or any(not valid_pattern(p) for p in patterns):
+            raise Error(f"repositories.{field} must be a list of OWNER/REPO patterns")
+    if not rules["allow"]:
+        raise Error("repositories.allow must not be empty")
+    return path.resolve(), config
+
+
+def find_key(config, config_path):
+    explicit = config["app"].get("key_file")
+    if explicit:
+        key = Path(explicit).expanduser()
+        paths = [key if key.is_absolute() else config_path.parent / key]
+    else:
+        paths = [user_dir() / "private-key.pem", SYSTEM_DIR / "private-key.pem"]
+    for path in paths:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+            raise Error(f"private key must be a regular file with no group/other permissions: {path}")
+        if not os.access(path, os.R_OK):
+            raise Error(f"private key is not readable: {path}")
+        return path.resolve()
+    raise Error("private key missing; configure app.key_file or install private-key.pem in ~/.config/pi-gh or /etc/pi-gh")
+
+
+def app_jwt(config, key):
+    tool = shutil.which("gh-token")
+    if not tool:
+        raise Error("gh-token missing from PATH; see README.md dependency setup")
+    try:
+        result = subprocess.run([tool, "generate", "--app-id", str(config["app"]["app_id"]), "--key", str(key), "--jwt", "--duration", "2"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Error("gh-token could not run or timed out") from None
+    # Never relay dependency output: it can contain a JWT or key material.
+    jwt = result.stdout.strip()
+    if result.returncode or len(jwt.split(".")) != 3 or not TOKEN.fullmatch(jwt):
+        raise Error("gh-token failed to generate an app JWT (check the key and App ID)")
+    return jwt
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def api(method, path, bearer, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(API + path, data=data, method=method, headers={
+        "Authorization": "Bearer " + bearer,
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "pi-gh",
+        "Content-Type": "application/json",
+    })
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise Error(f"GitHub API returned HTTP {exc.code}; check installation access and app permissions") from None
+    except (OSError, ValueError):
+        raise Error("GitHub API connection failed or returned invalid JSON") from None
+
+
+def mint(config, jwt, repo=None, permissions=None):
+    body = {} if repo is None else {"repositories": [repo.split("/")[1]]}
+    if permissions is not None:
+        body["permissions"] = permissions
+    result = api("POST", f'/app/installations/{config["app"]["installation_id"]}/access_tokens', jwt, body)
+    if not isinstance(result, dict):
+        raise Error("GitHub returned an invalid token response")
+    granted = result.get("permissions")
+    if not isinstance(granted, dict):
+        raise Error("GitHub token response lacks permissions")
+    if granted.get("administration", "none") != "none":
+        raise Error("app has Administration permission; remove it in GitHub App settings")
+    if permissions is not None and any(granted.get(name) != level for name, level in permissions.items()):
+        raise Error("installation token lacks the requested permissions; check and approve app permission grants")
+    token = result.get("token")
+    if not isinstance(token, str) or not TOKEN.fullmatch(token):
+        raise Error("GitHub returned an invalid installation token")
+    try:
+        expiry = datetime.fromisoformat(result["expires_at"].replace("Z", "+00:00"))
+        if expiry <= datetime.now(timezone.utc):
+            raise ValueError()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise Error("GitHub returned an invalid or expired token expiry") from None
+    return token
+
+
+def installed_repos(config, jwt):
+    # This installation-wide token is used only for listing, never passed to a child.
+    token = mint(config, jwt)
+    repos = []
+    for page in range(1, 1001):
+        result = api("GET", f"/installation/repositories?per_page=100&page={page}", token)
+        if not isinstance(result, dict) or not isinstance(result.get("repositories"), list):
+            raise Error("GitHub returned an invalid repository list")
+        try:
+            batch = [repository(item["full_name"]) for item in result["repositories"]]
+        except (KeyError, TypeError):
+            raise Error("GitHub returned an invalid repository name") from None
+        repos.extend(batch)
+        if len(batch) < 100:
+            return sorted(set(repos))
+    raise Error("repository listing exceeded 1000 pages")
+
+
+def create_repository(config, jwt, repo, private, description):
+    installation = api("GET", f'/app/installations/{config["app"]["installation_id"]}', jwt)
+    account = installation.get("account", {}) if isinstance(installation, dict) else {}
+    normalized = repository(repo)
+    owner = normalized.split("/")[0]
+    name = repo.split("/")[1]
+    if not isinstance(account, dict) or str(account.get("login", "")).lower() != owner:
+        raise Error("repository owner does not match the configured installation account")
+    account_type = account.get("type")
+    if account_type not in ("User", "Organization"):
+        raise Error("installation account must be a User or Organization")
+    token = mint(config, jwt, permissions={"repository_creation": "write"})
+    endpoint = "/user/repos" if account_type == "User" else f"/orgs/{owner}/repos"
+    try:
+        result = api("POST", endpoint, token, {"name": name, "private": private, "description": description})
+    except Error as exc:
+        raise Error(f"{exc}; creation was not confirmed: inspect {repo} before retrying") from None
+    if not isinstance(result, dict) or str(result.get("full_name", "")).lower() != normalized or result.get("private") is not private:
+        raise Error(f"unexpected creation response; inspect {repo} before retrying")
+    return f'https://github.com/{result["full_name"]}'
+
+
+def credential(operation):
+    if operation != "get":
+        return 0
+    fields = {}
+    for line in sys.stdin:
+        if not line.strip():
+            break
+        key, separator, value = line.rstrip("\n").partition("=")
+        if separator:
+            fields[key] = value
+    path = fields.get("path", "")
+    if path.endswith(".git"):
+        path = path[:-4]
+    if fields.get("protocol") != "https" or fields.get("host") != "github.com" or path.lower() != os.environ.get("GH_REPO", "").lower() or not os.environ.get("GH_TOKEN"):
+        return 0
+    print("username=x-access-token\npassword=" + os.environ["GH_TOKEN"] + "\n")
+    return 0
+
+
+def command_environment(repo, token):
+    env = os.environ.copy()
+    for name in ("GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_DEBUG", "GIT_TRACE", "GIT_TRACE_CURL", "GIT_CURL_VERBOSE", "GIT_CONFIG_PARAMETERS"):
+        env.pop(name, None)
+    env.update(GH_TOKEN=token, GH_HOST="github.com", GH_REPO=repo, GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0")
+    # Command-local configuration resets inherited helpers without changing disk config.
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT", "0"))
+        if count < 0 or count > 10000:
+            raise ValueError()
+    except ValueError:
+        raise Error("invalid GIT_CONFIG_COUNT") from None
+    env["GIT_ASKPASS"] = "false"
+    helper = "!" + shlex.join([sys.executable, str(Path(__file__).resolve()), "credential"])
+    for key, value in (("credential.helper", ""), ("credential.helper", helper), ("credential.useHttpPath", "true")):
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = value
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    return env
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", help="explicit TOML configuration (no fallback)")
+    subs = parser.add_subparsers(dest="action", required=True)
+    subs.add_parser("check", help="validate local configuration, key permissions and dependencies; no network")
+    subs.add_parser("repos", help="list installed repositories with allow/deny decisions")
+    create = subs.add_parser("create", help="create a repository in the configured installation account (private by default)")
+    create.add_argument("repository")
+    visibility = create.add_mutually_exclusive_group()
+    visibility.add_argument("--private", dest="private", action="store_true", default=True)
+    visibility.add_argument("--public", dest="private", action="store_false")
+    create.add_argument("--description", default="")
+    run = subs.add_parser("exec", help="run a command with a fresh repository-scoped token")
+    run.add_argument("repository")
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    helper = subs.add_parser("credential", help="internal Git credential helper")
+    helper.add_argument("operation", choices=["get", "store", "erase"])
+    args = parser.parse_args(argv)
+    if args.action == "credential":
+        return credential(args.operation)
+    repo = repository(args.repository) if args.action in ("exec", "create") else None
+    config_path, config = load_config(args.config)
+    if repo and not allowed(repo, config):
+        raise Error(f"repository denied by configuration: {repo}")
+    command = args.command if args.action == "exec" else []
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if args.action == "exec" and not command:
+        raise Error("exec requires -- COMMAND [ARG ...]")
+    if command and not shutil.which(command[0]):
+        raise Error(f"command not found: {command[0]}")
+    key = find_key(config, config_path)
+    if args.action == "check":
+        if not shutil.which("gh-token"):
+            raise Error("gh-token missing from PATH")
+        print(f"Configuration: {config_path}\nPrivate key: {key}\ngh-token: available\ngh: {'available' if shutil.which('gh') else 'not installed'}\nNo network checks performed.")
+        return 0
+    jwt = app_jwt(config, key)
+    if args.action == "create":
+        print(create_repository(config, jwt, args.repository, args.private, args.description), flush=True)
+        try:
+            installation = api("GET", f"/repos/{repo}/installation", jwt)
+            accessible = isinstance(installation, dict) and installation.get("id") == config["app"]["installation_id"]
+        except Error:
+            accessible = False
+        if not accessible:
+            print(f"pi-gh: repository created, but installation access is not confirmed; add {repo} to the installation's selected repositories before exec. Do not create it again.", file=sys.stderr)
+        return 0
+    if args.action == "repos":
+        for name in installed_repos(config, jwt):
+            print(f"{'allow' if allowed(name, config) else 'deny '} {name}")
+        return 0
+    installation = api("GET", f"/repos/{repo}/installation", jwt)
+    if not isinstance(installation, dict) or installation.get("id") != config["app"]["installation_id"]:
+        raise Error(f"repository is not accessible to the configured installation: {repo}")
+    token = mint(config, jwt, repo)
+    os.execvpe(command[0], command, command_environment(repo, token))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Error as exc:
+        print(f"pi-gh: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except OSError:
+        print("pi-gh: local file or process operation failed", file=sys.stderr)
+        sys.exit(1)
