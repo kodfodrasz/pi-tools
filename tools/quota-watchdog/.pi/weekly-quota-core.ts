@@ -13,7 +13,7 @@ export type WeeklyQuotaResult = {
 
 const unavailable = (threshold: number | null, freshness: "stale" | "unavailable" = "unavailable", fetchedAt: string | null = null): WeeklyQuotaResult => ({
   weeklyRemainingPercent: null, resetAt: null, fetchedAt, freshness,
-  stop: threshold !== null, stopAtRemainingPercent: threshold,
+  stop: !!threshold, stopAtRemainingPercent: threshold,
 });
 
 export type WeeklyQuotaSample = {
@@ -55,7 +55,7 @@ export function normalizeWeeklyQuota(snapshot: unknown, now = Date.now(), thresh
     resetAt: typeof resetAt === "string" && Number.isFinite(Date.parse(resetAt)) ? resetAt : null,
     fetchedAt: (snapshot as { fetchedAt: string }).fetchedAt,
     freshness: "fresh",
-    stop: threshold !== null && sample.weeklyRemainingFraction <= threshold / 100,
+    stop: !!threshold && sample.weeklyRemainingFraction <= threshold / 100,
     stopAtRemainingPercent: threshold,
   };
 }
@@ -299,6 +299,11 @@ export async function setProjectHardStopEnabled(agentDir: string, cwd: string, e
   return updateProjectQuotaConfig(agentDir, cwd, { hardWarningEnabled: enabled });
 }
 
+export async function setProjectHardWarningOffset(agentDir: string, cwd: string, offset: number): Promise<string> {
+  if (typeof offset !== "number" || !Number.isFinite(offset)) throw new Error("Invalid hard warning offset");
+  return updateProjectQuotaConfig(agentDir, cwd, { hardWarningOffsetPercent: offset });
+}
+
 export async function readQuotaWatchdogResult(
   agentDir: string,
   cwd: string,
@@ -356,10 +361,10 @@ export function transitionQuotaWatchdog(
     next = { policyKey, softWarned: false, hardWarned: false, hardStopGrace: undefined, pendingAdvisory: undefined };
   }
   if (!config.hardWarningEnabled || !config.periodicChecksEnabled || config.periodicCheckIntervalMinutes === 0
-    || config.stopAtRemainingPercent === null) {
+    || !config.stopAtRemainingPercent) {
     next = { ...next, hardStopGrace: undefined };
   }
-  if (sample.freshness !== "fresh" || sample.weeklyRemainingFraction === null || config.stopAtRemainingPercent === null) {
+  if (sample.freshness !== "fresh" || sample.weeklyRemainingFraction === null || !config.stopAtRemainingPercent) {
     return { state: next, notification: undefined };
   }
 
@@ -396,7 +401,7 @@ export async function readPeriodicQuotaSample(
   loadSnapshot: () => Promise<unknown>,
   now?: number,
 ): Promise<WeeklyQuotaSample | undefined> {
-  if (!config.periodicChecksEnabled || config.periodicCheckIntervalMinutes === 0 || config.stopAtRemainingPercent === null) return undefined;
+  if (!config.periodicChecksEnabled || config.periodicCheckIntervalMinutes === 0 || !config.stopAtRemainingPercent) return undefined;
   return readWeeklyQuotaSample(loadSnapshot, now);
 }
 

@@ -175,3 +175,12 @@ test("invalid, malformed, and unreadable policy fails closed with complete outpu
     assertFullResult(failedWrite);
   });
 });
+
+test("a zero cutoff means no restriction", async () => {
+  assert.equal(normalizeWeeklyQuota(snapshot(0.01), now, 0).stop, false);
+  const stale = snapshot(0.95);
+  stale.fetchedAt = new Date(now - 60_001).toISOString();
+  assert.equal(normalizeWeeklyQuota(stale, now, 0).stop, false);
+  const failed = await readWeeklyQuota(async () => { throw new Error("offline"); }, now, 0);
+  assert.equal(failed.stop, false);
+});

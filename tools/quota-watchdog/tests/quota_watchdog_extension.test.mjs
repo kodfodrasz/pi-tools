@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -95,13 +95,25 @@ test("runtime hard-stop command is run-scoped and never escalates to an idle or 
     ).href);
     const handlers = new Map();
     let command;
+    let completeArguments;
     const pi = {
       registerTool() {},
       on(name, handler) { handlers.set(name, handler); },
-      registerCommand(name, definition) { assert.equal(name, "quota-watchdog"); command = definition.handler; },
+      registerCommand(name, definition) {
+        assert.equal(name, "quota-watchdog");
+        command = definition.handler;
+        completeArguments = definition.getArgumentCompletions;
+      },
     };
     registerExtension(pi);
 
+    assert.deepEqual(completeArguments("").map((item) => item.value), ["status", "clear", "set", "hard-stop on", "hard-stop off", "hard-stop-offset"]);
+    assert.deepEqual(completeArguments("   ").map((item) => item.value), ["status", "clear", "set", "hard-stop on", "hard-stop off", "hard-stop-offset"]);
+    assert.deepEqual(completeArguments(" sta").map((item) => item.value), ["status"]);
+    assert.deepEqual(completeArguments("sta").map((item) => item.value), ["status"]);
+    assert.deepEqual(completeArguments("hard-stop ").map((item) => item.value), ["hard-stop on", "hard-stop off"]);
+    assert.deepEqual(completeArguments("hard-stop-o").map((item) => item.value), ["hard-stop-offset"]);
+    assert.equal(completeArguments("hard-stop-offset "), null);
     let idle = false;
     let aborts = 0;
     const notifications = [];
@@ -122,8 +134,54 @@ test("runtime hard-stop command is run-scoped and never escalates to an idle or 
       await new Promise(setImmediate);
     };
 
+    await command("hard-stop-offset 5.25", ctx);
+    let offsetSettings = await readQuotaWatchdogConfig(agentDir, cwd);
+    assert.equal(offsetSettings.config.hardWarningOffsetPercent, -5.25);
+    const expectedStatus = `Quota threshold: 40%; hard-stop offset: -5.25 percentage points; hard stop: disabled\nHard threshold: 34.75%\nProject settings: ${offsetSettings.projectPath}`;
+    assert.equal(notifications.at(-1), expectedStatus);
+    const rawSettings = JSON.parse(await readFile(offsetSettings.projectPath, "utf8"));
+    assert.equal(rawSettings.hardWarningOffsetPercent, -5.25);
+    await command("status", ctx);
+    assert.equal(notifications.at(-1), expectedStatus);
+    const projectSettingsPath = offsetSettings.projectPath;
+    const projectSettings = JSON.parse(await readFile(projectSettingsPath, "utf8"));
+    assert.equal(projectSettings.hardWarningEnabled, undefined);
+    await command("set .5", ctx);
+    assert.equal((await readQuotaWatchdogConfig(agentDir, cwd)).config.stopAtRemainingPercent, 0.5);
+    await command("40", ctx);
+    await command("hard-stop-offset .5", ctx);
+    assert.equal((await readQuotaWatchdogConfig(agentDir, cwd)).config.hardWarningOffsetPercent, -0.5);
+    await command("hard-stop-offset 2.5", ctx);
+    offsetSettings = await readQuotaWatchdogConfig(agentDir, cwd);
+    assert.equal(offsetSettings.config.hardWarningOffsetPercent, -2.5);
+    const beforeInvalidOffset = await readFile(projectSettingsPath, "utf8");
+    await command("hard-stop-offset nope", ctx);
+    assert.match(notifications.at(-1), /Hard-stop offset must be a number with magnitude at most 100/);
+    assert.equal(await readFile(projectSettingsPath, "utf8"), beforeInvalidOffset);
+    await command("hard-stop-offset -1", ctx);
+    assert.equal((await readQuotaWatchdogConfig(agentDir, cwd)).config.hardWarningOffsetPercent, -1);
+    await command("hard-stop-offset -100", ctx);
+    assert.equal((await readQuotaWatchdogConfig(agentDir, cwd)).config.hardWarningOffsetPercent, -100);
+    const beforeTooLargeOffset = await readFile(projectSettingsPath, "utf8");
+    await command("hard-stop-offset -100.1", ctx);
+    assert.match(notifications.at(-1), /Hard-stop offset must be a number with magnitude at most 100/);
+    assert.equal(await readFile(projectSettingsPath, "utf8"), beforeTooLargeOffset);
+    await command("hard-stop-offset 100.1", ctx);
+    assert.match(notifications.at(-1), /Hard-stop offset must be a number with magnitude at most 100/);
+    await command("set 100.1", ctx);
+    assert.match(notifications.at(-1), /Value must be a number from 0 to 100/);
+    await command("set -1", ctx);
+    assert.match(notifications.at(-1), /Value must be a number from 0 to 100/);
+    assert.equal(await readFile(projectSettingsPath, "utf8"), beforeTooLargeOffset);
+
+    await command("hard-stop-offset 2.5", ctx);
     await command("hard-stop on", ctx);
-    assert.match(notifications.at(-1), /hard stop: enabled/);
+    assert.match(notifications.at(-1), /hard-stop offset: -2.5 percentage points; hard stop: enabled\nHard threshold: 37.5%/);
+    await command("hard-stop-offset 35", ctx);
+    assert.match(notifications.at(-1), /hard-stop offset: -35 percentage points; hard stop: enabled\nHard threshold: 5%/);
+    assert.equal((await readQuotaWatchdogConfig(agentDir, cwd)).config.hardWarningEnabled, true);
+    await command("hard-stop-offset 0", ctx);
+    assert.match(notifications.at(-1), /hard-stop offset: 0 percentage points; hard stop: enabled\nHard threshold: 40%/);
     const enabledConfig = await readQuotaWatchdogConfig(agentDir, cwd);
     assert.equal(enabledConfig.config.stopAtRemainingPercent, 40);
     assert.equal(enabledConfig.config.hardWarningEnabled, true);

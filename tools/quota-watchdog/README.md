@@ -1,6 +1,6 @@
 # Quota watchdog
 
-The quota tool reads the OpenAI Codex 7-day usage window. With a configured target, the extension checks quota during a Pi session. Reaching the target queues an advisory not to start new work. An optional hard stop is disabled by default; when enabled, reaching its hard threshold warns Pi to stop safely and gives the same active Pi run one check interval before aborting it if it is still active.
+The quota tool reads the OpenAI Codex 7-day usage window. With a configured target, the extension checks quota during a Pi session. Reaching the target queues an advisory not to start new work. An optional hard stop is disabled by default; when enabled, reaching its hard threshold warns Pi to stop safely and gives the same active Pi run one check interval before aborting it if it is still active. A target of `0` is treated as disabled (no restriction), the same as `null`.
 
 ## Settings
 
@@ -22,7 +22,7 @@ Only its `stopAtRemainingPercent` field is read. The new project settings file i
 <getAgentDir()>/quota-watchdog/projects/<sha256-of-absolute-ctx.cwd>.json
 ```
 
-User and new project settings are outside the Git working tree. `/quota-watchdog status` displays the effective target, hard-stop status, and project file path. `/quota-watchdog <0–100>` and `/quota-watchdog clear` keep their existing target-setting behavior and write only the new project file. A clear writes `stopAtRemainingPercent: null`, overriding both user and legacy targets. `/quota-watchdog hard-stop on` and `/quota-watchdog hard-stop off` toggle and persist the existing `hardWarningEnabled` option in that same project file. The command takes effect in the current session without a restart; turning it off cancels any pending hard-stop grace period. These writes preserve other project settings. A finite positive hard-warning offset is normalized to a nonpositive value when saved.
+User and new project settings are outside the Git working tree. `/quota-watchdog status` displays the effective quota threshold and normalized signed hard-stop offset on line one, the hard threshold on line two, and the project settings path on line three. The hard threshold is shown even while hard stop is disabled; it is unavailable without a quota threshold, and marked unreachable when negative. `/quota-watchdog <0–100>` and `/quota-watchdog clear` keep their existing target-setting behavior and write only the new project file. A clear writes `stopAtRemainingPercent: null`, overriding both user and legacy targets. `/quota-watchdog hard-stop on` and `/quota-watchdog hard-stop off` toggle and persist the existing `hardWarningEnabled` option in that same project file. `/quota-watchdog hard-stop-offset <number>` saves an offset in percentage points. CLI values may be decimal numbers from -100 to 100; either sign is accepted and stored as a nonpositive value. This changes only the offset and does not toggle hard stop. Status and command feedback show the normalized signed offset, including while hard stop is disabled, and the effective hard threshold whenever a target exists. A negative effective threshold is marked unreachable. The command takes effect in the current session without a restart; turning it off cancels any pending hard-stop grace period. These writes preserve other project settings. A finite positive hard-warning offset is normalized to a nonpositive value when saved.
 
 The legacy file is never copied, migrated, or written. A former standalone/script-relative `.pi/weekly-quota.json` beside a shared extension is not consulted or migrated: reading it could apply one checkout's target in another project. An invalid cwd-scoped legacy file fails closed unless the new project file has an explicit valid target, including `null`. Invalid cutoff values in user or new project JSON fail closed rather than being ignored.
 
@@ -30,11 +30,11 @@ Supported fields and defaults:
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `stopAtRemainingPercent` | `null` | Inclusive 7-day remaining target, from 0 to 100. No target means periodic checks make no quota service requests. |
+| `stopAtRemainingPercent` | `null` | Inclusive 7-day remaining target, from 1 to 100. `0` or `null` means no target/restriction; periodic checks make no quota service requests. |
 | `periodicChecksEnabled` | `true` | Enables session-managed periodic checks when a target exists. |
 | `periodicCheckIntervalMinutes` | `5` | Interval in minutes. Zero disables periodic checks. |
 | `hardWarningEnabled` | `false` | The single opt-in for hard-stop escalation. When enabled, the hard threshold warns and starts the delayed Pi-run abort. |
-| `hardWarningOffsetPercent` | `0` | Percentage-point offset below the target. The hard threshold is `target - abs(offset)`. Finite signed values are accepted and interpreted as `-abs(value)`. |
+| `hardWarningOffsetPercent` | `0` | Percentage-point offset below the target. The hard threshold is `target + normalized offset`. Finite signed values are accepted and interpreted as `-abs(value)`. Set it with `/quota-watchdog hard-stop-offset <number>`; either sign is accepted for values from -100 to 100. |
 | `softWarningMessage` | built-in advisory | Literal replacement text for the advisory at the ordinary target. |
 | `hardWarningMessage` | built-in warning | Literal replacement text for the hard-threshold warning. A fixed stop-safely instruction is also included when hard stop is enabled. |
 

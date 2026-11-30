@@ -491,3 +491,10 @@ test("periodic timer waits for its first interval, skips overlaps, and stops cle
   await new Promise(setImmediate);
   assert.equal(calls, 2);
 });
+
+test("a zero target disables advisory and hard-stop escalation", async () => {
+  const policy = config({ stopAtRemainingPercent: 0, hardWarningEnabled: true, periodicCheckIntervalMinutes: 1 });
+  const transition = transitionQuotaWatchdog(createQuotaWatchdogState(), fresh(1), policy);
+  assert.equal(transition.notification, undefined);
+  assert.equal(await readPeriodicQuotaSample(policy, async () => quotaSnapshot(0.1)), undefined);
+});

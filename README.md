@@ -15,8 +15,9 @@ This Pi package exposes the two skills and quota watchdog extension only. It doe
 ## Features
 
 - [Quota watchdog](#quota-watchdog) — Warn Pi at your Codex quota target, with an optional delayed abort of the active Pi run.
-- [GitHub App access](#github-app-access) — Work with approved GitHub repositories without using your personal login.
 - [Kodfodrasz coding skill](#kodfodrasz-coding-skill) — Guide Pi toward a pragmatic, minimalist coding style that favors functional programming where it helps.
+- [GitHub App access](#github-app-access) — Work with approved GitHub repositories without using your personal login.
+
 - [Fish shell completion](#fish-shell-completion) — Get tab completion for Pi commands and options in Fish.
 
 ### Quota watchdog
@@ -29,19 +30,19 @@ The watchdog also requires the [`@wayner6/pi-usage`](https://www.npmjs.com/packa
 pi install npm:@wayner6/pi-usage
 ```
 
-Before leaving Pi to work unattended, run `/quota-watchdog 20` to set a 20% advisory target. Run `/quota-watchdog hard-stop on` to enable delayed cancellation at the hard threshold; `/quota-watchdog hard-stop off` disables it again. Use `pi-usage` itself when you just want to see your usage.
-
-### GitHub App access
-
-Give Pi access to selected repositories through a GitHub App instead of your personal GitHub login. The [GitHub App setup guide](skills/github-app/README.md) covers installing `pi-gh` and configuring the App.
-
-Once set up, ask Pi, “Use `pi-gh` to list the open pull requests in `OWNER/REPO`.”
+Before leaving Pi to work unattended, run `/quota-watchdog 20` to set a 20% advisory target. A target of `0` disables quota restrictions (the same as `clear`). Run `/quota-watchdog hard-stop-offset 5` to place the hard threshold five percentage points below that target, then `/quota-watchdog hard-stop on` to enable delayed cancellation; `/quota-watchdog hard-stop off` disables it again. The offset can be set while hard stop is off. Use `/quota-watchdog status` to see the saved offset and applicable threshold, or use `pi-usage` itself when you just want to see your usage.
 
 ### Kodfodrasz coding skill
 
 Use this skill to guide Pi toward pragmatic, minimalist code. It favors pure functions for logic, keeps side effects explicit, and avoids abstractions that don’t earn their keep. It also encourages focused tests and plain technical writing. See the [coding skill guide](skills/kodfodrasz/README.md) for details.
 
 For example: “Use the Kodfodrasz skill to review this change for readability and suggest a simpler approach where it helps.”
+
+### GitHub App access
+
+Give Pi access to selected repositories through a GitHub App instead of your personal GitHub login. The [GitHub App setup guide](skills/github-app/README.md) covers installing `pi-gh` and configuring the App.
+
+Once set up, ask Pi, “Use `pi-gh` to list the open pull requests in `OWNER/REPO`.”
 
 ### Fish shell completion
 
